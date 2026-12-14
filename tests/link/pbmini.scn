@@ -1,0 +1,35 @@
+# Puzzle Bobble Mini (Japan, Europe) (v1.10), two players over the link
+# cable. Both pass the title and move to VS-PLAYER; console 0 chooses it,
+# which takes both to the stage select as 1P and 2P, and chooses NORMAL.
+# Then each aims and shoots in the game the two run together.
+#
+# At frame 1000 each console's screen shows both fields, and the expect
+# lines read work RAM that holds the shared game: with console 1 idle
+# instead of shooting, console 0 has 0 at 234 and 624 and 78 at 1024, so
+# these values reached console 0 from console 1's buttons over the cable.
+# After that the cable is pulled and plugged back in, and console 1 is
+# reset.
+#
+#   make -C samples/link/harness proof PROOF=/abs/tests/link/pbmini.scn \
+#      BIND='ngp=/abs/mednafen_ngp_libretro.so pb=/abs/pbmini.ngc'
+console 0 core=ngp rom=pb
+console 1 core=ngp rom=pb
+option 0 ngp_rtc deterministic
+option 1 ngp_rtc deterministic
+input 0 0 pbmini_c0.inp
+input 1 0 pbmini_c1.inp
+0 cable 0:0 1:0
+400 checkpoint menu
+900 save mid
+900 checkpoint in_flight
+1000 checkpoint game
+1000 expect 0 system 234 76
+1000 expect 0 system 624 77
+1000 expect 0 system 1024 194
+1000 expect 1 system 234 76
+1000 expect 1 system 624 77
+1000 expect 1 system 1024 194
+1060 uncable 0:0
+1120 cable 0:0 1:0
+1180 reset 1
+1300 end

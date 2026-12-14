@@ -1,0 +1,16 @@
+# frame, joypad mask (hex): A on the title, VS-PLAYER, then aim and shoot
+# in the game console 0 started
+300 0001
+304 0000
+340 0020
+344 0000
+780 0040
+790 0000
+792 0001
+796 0000
+860 0080
+880 0000
+882 0001
+886 0000
+940 0001
+944 0000
