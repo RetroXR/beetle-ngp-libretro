@@ -233,11 +233,18 @@ static void advance(uint64_t local, uint64_t request)
    pump();
 }
 
+/* Where the port stands: the clock, or the grant if the last instruction
+ * ran past it, which counts as having stopped there. */
+static uint64_t stand(void)
+{
+   return (grant != RETRO_LINK_UNBOUNDED && own_clock > grant) ? grant : own_clock;
+}
+
 /* Before the next instruction: make sure it starts below the grant. */
 static void hold_to_grant(void)
 {
    while (own_clock < frame_end && grant != RETRO_LINK_UNBOUNDED && own_clock >= grant)
-      advance(own_clock, own_clock + LINK_GRAIN);
+      advance(stand(), stand() + LINK_GRAIN);
 }
 
 void ngp_link_frame_begin(void)
@@ -265,6 +272,10 @@ void ngp_link_frame_end(void)
 {
    if (!link_port)
       return;
+   /* An instruction that ran past the grant may have finished the span; the
+    * port stands at the grant until the peers let it reach the end. */
+   while (grant != RETRO_LINK_UNBOUNDED && grant < frame_end)
+      advance(grant, frame_end);
    advance(frame_end, frame_end);
    edge = frame_end;
 }
