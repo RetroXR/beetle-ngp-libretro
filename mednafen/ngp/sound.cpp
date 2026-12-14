@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <string.h>
 
 #include "neopop.h"
 #include "sound.h"
@@ -118,9 +119,39 @@ extern "C" int MDFNNGPCSOUND_StateAction(void *data, int load, int data_only)
    if(!MDFNSS_StateAction(data, load, data_only, StateRegs, "SND", false))
       return 0;
 
+   /* What the resampler holds at a frame edge: its fractional position, the
+    * bass filter's accumulator and the tail of the last frame's impulses,
+    * which the next frame's first samples still sum. Without them the first
+    * frame after a load sounds, and hashes, unlike the one that was saved. */
+   Blip_Buffer *blips[3] = { buf.center(), buf.left(), buf.right() };
+   uint64_t blip_offset[3];
+   int32_t blip_accum[3];
+   int32_t blip_tail[3][blip_buffer_extra_];
+   for (unsigned i = 0; i < 3; i++)
+   {
+      blip_offset[i] = blips[i]->offset_;
+      blip_accum[i] = blips[i]->reader_accum_;
+      memcpy(blip_tail[i], blips[i]->buffer_, sizeof(blip_tail[i]));
+   }
+   SFORMAT BlipRegs[] =
+   {
+      SFARRAY64N(blip_offset, 3, "Offset"),
+      SFARRAY32N(blip_accum, 3, "Accum"),
+      SFARRAY32N(&blip_tail[0][0], 3 * blip_buffer_extra_, "Tail"),
+      SFEND
+   };
+   if(!MDFNSS_StateAction(data, load, data_only, BlipRegs, "SNDB", true))
+      return 0;
+
    if(load)
    {
       buf.clear();
+      for (unsigned i = 0; i < 3; i++)
+      {
+         blips[i]->offset_ = blip_offset[i];
+         blips[i]->reader_accum_ = blip_accum[i];
+         memcpy(blips[i]->buffer_, blip_tail[i], sizeof(blip_tail[i]));
+      }
       apu.load_state(&sn_state);
 
       LastDACLeft = CurrentDACLeft;
