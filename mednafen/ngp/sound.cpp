@@ -138,6 +138,8 @@ extern "C" int MDFNNGPCSOUND_StateAction(void *data, int load, int data_only)
       SFARRAY64N(blip_offset, 3, "Offset"),
       SFARRAY32N(blip_accum, 3, "Accum"),
       SFARRAY32N(&blip_tail[0][0], 3 * blip_buffer_extra_, "Tail"),
+      SFARRAY32N(sn_state.last_amp_left, 4, "LastAmpLeft"),
+      SFARRAY32N(sn_state.last_amp_right, 4, "LastAmpRight"),
       SFEND
    };
    if(!MDFNSS_StateAction(data, load, data_only, BlipRegs, "SNDB", true))
