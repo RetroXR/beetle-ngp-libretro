@@ -109,6 +109,10 @@ static void RunZ80(void)
    }
 }
 
+/* The picture being drawn while the link port is attached, kept in the
+ * savestate so a state taken part way through one finishes it. */
+static uint16_t back_pixels[160 * 152];
+
 static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
 {
    bool MeowMeow        = false;
@@ -122,23 +126,25 @@ static void Emulate(EmulateSpecStruct *espec, int16_t *sound_buf)
 
    ngpc_soundTS         = 0;
 
-   if (ngp_fixed_frames)
+   if (ngp_link_attached())
    {
-      /* A fixed window (link.h). The frame is a hardware constant, so vblank
-       * stays inside the window and only where it stops moves. */
-      uint32_t ticks = ngp_link_frame_begin(NGP_FRAME_TICKS);
-      uint32_t ran   = 0;
+      /* A fixed span on the link port's clock (link.h). Pictures are drawn
+       * into a back buffer and shown as each one finishes, so the frontend
+       * always gets the last whole picture, wherever the span ends. */
+      MDFN_Surface back = *espec->surface;
+      back.pixels = back_pixels;
 
-      while (ran < ticks)
+      ngp_link_frame_begin();
+      while (ngp_link_frame_running())
       {
          int32 timetime = (uint8)TLCS900h_interpret();
-         updateTimers(espec->surface, timetime);
-         ngp_link_ran(timetime);
+         if (updateTimers(&back, timetime))
+            memcpy(espec->surface->pixels, back_pixels, sizeof(back_pixels));
          z80_runtime += timetime;
-         ran += timetime;
          RunZ80();
+         ngp_link_ran(timetime);
       }
-      ngp_link_frame_end(ran, ticks);
+      ngp_link_frame_end();
    }
    else
    {
@@ -327,6 +333,12 @@ void StateAction(StateMem *sm, int load, int data_only)
       SFEND
    };
 
+   SFORMAT Back_StateRegs[] =
+   {
+      SFARRAY16N(back_pixels, 160 * 152, "back_pixels"),
+      SFEND
+   };
+
    SFORMAT TLCS_StateRegs[] =
    {
       { &pc, (uint32_t)sizeof(pc), MDFNSTATE_RLSB, "PC" },
@@ -342,6 +354,7 @@ void StateAction(StateMem *sm, int load, int data_only)
 
    MDFNSS_StateAction(sm, load, data_only, StateRegs, "MAIN", false);
    MDFNSS_StateAction(sm, load, data_only, TLCS_StateRegs, "TLCS", false);
+   MDFNSS_StateAction(sm, load, data_only, Back_StateRegs, "BACK", true);
    MDFNNGPCDMA_StateAction(sm, load, data_only);
    MDFNNGPCSOUND_StateAction(sm, load, data_only);
    ngpgfx_StateAction(NGPGfx, sm, load, data_only);
@@ -408,13 +421,6 @@ static void check_color_depth(void)
 static void check_variables(void)
 {
    struct retro_variable var = {0};
-
-   var.key   = "ngp_fixed_frames";
-   var.value = NULL;
-   ngp_fixed_frames = false;
-   if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value
-         && !strcmp(var.value, "enabled"))
-      ngp_fixed_frames = true;
 
    var.key   = "ngp_rtc";
    var.value = NULL;

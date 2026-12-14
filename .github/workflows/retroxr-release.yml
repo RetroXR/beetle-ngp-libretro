@@ -2,15 +2,15 @@
 # and publish it as a release, so retroXR's CoreDownloadManager can fetch it.
 #
 # This fork carries the SNK link cable: SIO0 (mednafen/ngp/link.c) joins a link
-# bus the frontend hosts through RETRO_ENVIRONMENT_GET_LINK_INTERFACE
-# (libretro/RetroArch#19454) and speaks `ngp-sio`. With no bus, or nothing
+# bus the frontend hosts through RETRO_ENVIRONMENT_GET_LINK_INTERFACE (link
+# interface v1) and speaks `ngp-sio`. With no bus, or nothing
 # cabled, the port behaves as the stock core's does, so there is no option to
 # switch it on.
 #
 # It also lets netplay roll a cabled pair back as one group: ngp_rtc=deterministic
-# runs the clock on emulated time, ngp_fixed_frames makes every retro_run exactly
-# 102485 ticks so both units end frame N on one bus tick, and the savestate
-# carries the Z80 IRQ line, the serial registers and the whole link.
+# runs the clock on emulated time, every retro_run is exactly 102485 ticks while
+# the link port is attached, and the savestate carries the Z80 IRQ line, the
+# serial registers and the whole link.
 #
 #   Windows  mednafen_ngp_libretro.dll.zip          containing mednafen_ngp_libretro.dll
 #   Android  mednafen_ngp_libretro_android.so.zip   containing mednafen_ngp_libretro_android.so
@@ -264,9 +264,9 @@ jobs:
           It also lets netplay roll a cabled pair back together. The
           ngp_rtc=deterministic option runs the real-time clock on emulated time
           from 2000-01-01, so peers booted apart agree from the first frame.
-          ngp_fixed_frames makes every frame exactly 102485 ticks, so two cabled
-          units end frame N on one bus tick and can be stopped, captured and
-          restored as a group. The savestate now carries the Z80 IRQ line
+          While the link port is attached every frame is exactly 102485 ticks,
+          so two cabled units end frame N on one bus tick and can be stopped,
+          captured and restored as a group. The savestate now carries the Z80 IRQ line
           (upstream never saved it), the serial registers and the whole link.
           EOF
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

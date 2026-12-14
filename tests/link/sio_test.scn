@@ -1,0 +1,28 @@
+# Two Neo Geo Pockets on the link cable, each running sio_test.ngc
+# (make_sio_test.py): each sends a byte every few scanlines and keeps the
+# last byte it received at 0x4100 of work RAM. The state is saved with bytes
+# in flight; then the cable is pulled and plugged back in, and console 1 is
+# reset. Console 1 holds A, which adds 0x20 to every byte it sends: at
+# frame 300 each console has the other's latest byte at 0x4100 and its own
+# count at 0x4102.
+#
+#   python3 tests/link/make_sio_test.py /abs/sio_test.ngc
+#   make -C samples/link/harness proof PROOF=/abs/tests/link/sio_test.scn \
+#      BIND='ngp=/abs/mednafen_ngp_libretro.so rom=/abs/sio_test.ngc'
+console 0 core=ngp rom=rom
+console 1 core=ngp rom=rom
+option 0 ngp_rtc deterministic
+option 1 ngp_rtc deterministic
+input 1 0 sio_test_c1.inp
+0 cable 0:0 1:0
+100 checkpoint early
+150 save mid
+150 checkpoint in_flight
+200 uncable 0:0
+230 cable 0:0 1:0
+260 reset 1
+300 expect 0 system 258 25
+300 expect 1 system 258 26
+300 expect 0 system 256 57
+300 expect 1 system 256 24
+320 end

@@ -66,20 +66,6 @@ struct retro_core_option_v2_definition option_defs_us_v2[] = {
       },
       "system",
    },
-   {
-      "ngp_fixed_frames",
-      "Fixed-Window Frames",
-      NULL,
-      "Run every frame for exactly the console's 102485 CPU ticks instead of until the display's vblank, so two cabled units end each frame at the same instant. Netplay turns this on for a cabled pair; there is no reason to otherwise.",
-      NULL,
-      "system",
-      {
-         { "disabled", NULL },
-         { "enabled",  NULL },
-         { NULL, NULL},
-      },
-      "disabled",
-   },
    { NULL, NULL, NULL, NULL, NULL, NULL, {{0}}, NULL },
 };
 
@@ -110,17 +96,6 @@ struct retro_core_option_definition option_defs_us[] = {
          { NULL, NULL},
       },
       "system",
-   },
-   {
-      "ngp_fixed_frames",
-      "Fixed-Window Frames",
-      "Run every frame for exactly 102485 CPU ticks so two cabled units end each frame together (netplay).",
-      {
-         { "disabled", NULL },
-         { "enabled",  NULL },
-         { NULL, NULL},
-      },
-      "disabled",
    },
    { NULL, NULL, NULL, { NULL, NULL }, NULL },
 };

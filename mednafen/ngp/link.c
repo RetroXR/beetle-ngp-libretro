@@ -1,74 +1,85 @@
-/* The SNK link cable, carried over the frontend's link bus.
+/* The SNK link cable, carried over the frontend's link bus (libretro link
+ * interface v1, RETRO_ENVIRONMENT_GET_LINK_INTERFACE).
  *
  * The Neo Geo Pocket's serial port is a UART: each end clocks its own bytes out
  * and a byte that arrives lands in SC0BUF and raises INTRX0. There is no master
- * and no shared clock, so unlike a Game Boy lead nothing here has to settle who
- * drives the line -- the cable is two byte streams, one each way.
+ * and no shared clock, so the cable is two byte streams, one each way.
  *
- * A byte sent is stamped a horizon ahead of this machine's clock and broadcast.
- * A byte received waits in the inbox until this machine's own clock reaches its
- * stamp, then the comms hooks hand it to the guest. Both machines rendezvous
- * every grain, so neither can run more than a horizon ahead of the other and a
- * byte always lands at the same emulated moment on the machine receiving it,
- * whatever the host's threads did -- which is what netplay replays rely on. */
+ * The port's clock is the CPU's 6.144 MHz tick, own_clock. While the port is
+ * attached every retro_run covers exactly NGP_FRAME_TICKS of it, ending by
+ * emulated time; the last instruction's overshoot is carried into the next run.
+ *
+ * A byte sent is stamped at or after this port's promise, a grain ahead of
+ * where the port last published itself, and broadcast. The bus hands a message
+ * over only once its landing tick is below the grant, and this core never
+ * starts an instruction at or past a grant, so every byte is in the inbox
+ * before own_clock reaches its landing tick. The comms hooks hand it to the
+ * guest from that tick on. */
 
 #include <string.h>
 
 #include <libretro.h>
 
 #include "link.h"
-#include "link_interface.h"
 #include "system.h"
 #include "../state.h"
 #include "../state_helpers.h"
 
 extern retro_log_printf_t log_cb;
 
-/* Wire name. A peer with any other id is never joined to this one. */
-#define LINK_PROTOCOL "ngp-sio"
-
 /* The TLCS-900H's 6.144 MHz, the unit TLCS900h_interpret() counts in (515 a
  * scanline, 199 lines, 59.95 frames). */
 #define LINK_CLOCK_RATE ((uint64_t)6144000)
 
-/* Four scanlines. A byte at the 19200 baud every SNK title uses takes about
- * 3200 ticks, so a byte is late by less than its own length; the BIOS polls the
- * receiver once a scanline anyway. Each grain is a rendezvous between two
- * emulation threads, which is what stops this going much lower. */
+/* How far ahead of its local tick the port promises, and so how far it asks to
+ * run at each advance: four scanlines. A byte at the 19200 baud every SNK title
+ * uses takes about 3200 ticks, so a byte is late by less than its own length;
+ * the BIOS polls the receiver once a scanline anyway. */
 #define LINK_GRAIN ((uint64_t)2060)
 
-/* One byte on the wire at 19200 baud, start and stop bits included. The BIOS
- * hands a game's whole buffer over in one call, but the UART still shifts it out
- * a byte at a time, and a receiver's interrupt handler is written for that
- * spacing. */
+/* One byte on the wire at 19200 baud, start and stop bits included. */
 #define LINK_BYTE_TICKS ((uint64_t)3200)
 
+/* ngp-sio payload: 8 bytes, byte 0 the kind, byte 2 the value. */
 #define LINK_MSG_SIZE 8
 #define LINK_MSG_BYTE 1
 #define LINK_MSG_RTS  2
 
 #define INBOX_MAX 256
 
-static const struct retro_link_interface *link_if;
-static struct retro_link_interface link_storage;
-static retro_link_port_t *link_port;
-static bool anchored;
-static unsigned peers;
+static const struct retro_link_port_info link_port_info =
+{
+   0, RETRO_LINK_PROTOCOL_NGP_SIO, "Link cable", LINK_CLOCK_RATE, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_ports[] = { &link_port_info, NULL };
 
-static uint64_t now;
-static uint64_t limit;
+static struct retro_link_interface link_if;
+static bool link_ok;
+static retro_link_port_t *link_port;
+
+/* Ticks this machine has run, cable or not: the emulated clock, and the port's
+ * clock while it is attached. */
+static uint64_t own_clock;
+/* The tick the current retro_run started at (its frame edge), and where its
+ * span ends. own_clock may stand past edge by the last run's overshoot. */
+static uint64_t edge;
+static uint64_t frame_end;
+/* The promise last published, and the latest grant. */
+static uint64_t promise;
+static uint64_t grant;
+static uint32_t peers;
+
 static uint64_t line_free;
 /* When the byte a game last wrote to SC0BUF finishes shifting out; 0 = none.
  * Kept even with no cable in: the UART completes into thin air regardless. */
 static uint64_t tx_done_at;
-static uint64_t own_clock;
 
 static uint8_t inbox[INBOX_MAX];
 static uint64_t inbox_tick[INBOX_MAX];
-static unsigned inbox_count;
+static uint32_t inbox_count;
 /* How many at the front have raised INTRX0. They stay in the inbox, which is
  * also the BIOS's receive buffer, until a BIOS read takes them. */
-static unsigned inbox_raised;
+static uint32_t inbox_raised;
 
 /* The cable's handshake pair: each end's RTS output is the other's CTS input,
  * and several games wait on it between messages rather than on a byte. 0 is
@@ -76,27 +87,14 @@ static unsigned inbox_raised;
 #define RTS_MAX 64
 static uint8_t local_rts = 1;
 static uint8_t peer_rts = 1;
-static bool rts_unsaid;
+static uint8_t rts_unsaid;
 static uint8_t rts_val[RTS_MAX];
 static uint64_t rts_tick[RTS_MAX];
-static unsigned rts_count;
+static uint32_t rts_count;
 
-/* Fixed-window frames (ngp_fixed_frames, see link.h). */
-bool ngp_fixed_frames;
-/* The bus tick this window ends on, while one is running. */
-static uint64_t frame_end;
-static bool in_frame;
-/* Ticks the last window ran past its edge: the next one is that much shorter. */
-static uint32_t fixed_over;
-
-/* Whether a message stamped `tick` may be acted on yet. Past the edge of a
- * fixed window it waits for the next one: every peer has stopped AT the edge,
- * and what they will say beyond it is not known yet. */
 static bool due(uint64_t tick)
 {
-   if (tick > now)
-      return false;
-   return !(ngp_fixed_frames && in_frame && tick > frame_end);
+   return tick <= own_clock;
 }
 
 static void say(enum retro_log_level level, const char *msg, unsigned a, int b)
@@ -107,22 +105,27 @@ static void say(enum retro_log_level level, const char *msg, unsigned a, int b)
 
 void ngp_link_init(retro_environment_t env)
 {
-   memset(&link_storage, 0, sizeof(link_storage));
-   link_if = NULL;
-   if (env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_storage))
-      link_if = &link_storage;
+   memset(&link_if, 0, sizeof(link_if));
+   link_if.interface_version = RETRO_LINK_INTERFACE_VERSION;
+   link_if.ports             = link_ports;
+   link_if.flags             = 0;
+   link_ok = env(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_if)
+      && link_if.interface_version >= 1;
 }
 
 void ngp_link_start(void)
 {
-   if (!link_if || link_port)
+   if (!link_ok || link_port)
       return;
-   link_port = link_if->attach(0, LINK_PROTOCOL, LINK_CLOCK_RATE);
-   anchored = false;
+   link_port = link_if.attach(0, RETRO_LINK_PROTOCOL_NGP_SIO, LINK_CLOCK_RATE);
    peers = 0;
    inbox_count = 0;
    inbox_raised = 0;
-   limit = now;
+   rts_count = 0;
+   edge = own_clock;
+   frame_end = edge;
+   promise = own_clock;
+   grant = own_clock;
    if (!link_port)
       say(RETRO_LOG_WARN, "Link cable: the frontend refused port %u%d\n", 0, 0);
 }
@@ -131,20 +134,20 @@ void ngp_link_stop(void)
 {
    if (!link_port)
       return;
-   link_if->detach(link_port);
+   link_if.detach(link_port);
    link_port = NULL;
-   inbox_count = 0;
-   inbox_raised = 0;
    peers = 0;
 }
 
 void ngp_link_reset(void)
 {
-   /* The clock carries on: the bus must never see it go backwards. Only what
-    * was in flight to the old machine goes. */
-   inbox_count = 0;
-   inbox_raised = 0;
-   anchored = false;
+   /* The reset button. The clock carries on, and what is on the wire for
+    * this machine still reaches it: nothing of the link changes. */
+}
+
+bool ngp_link_attached(void)
+{
+   return link_port != NULL;
 }
 
 static void drop_front(void);
@@ -155,20 +158,31 @@ static void pump(void)
    uint8_t buf[LINK_MSG_SIZE];
    uint64_t tick;
    unsigned from;
-   size_t len = sizeof(buf);
+   size_t len;
 
-   while (link_if->recv(link_port, &tick, &from, buf, &len))
+   for (;;)
    {
-      if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_RTS)
+      len = sizeof(buf);
+      if (!link_if.recv_msg(link_port, &tick, &from, buf, &len))
+      {
+         if (len == 0)
+            break;
+         /* Longer than any ngp-sio message: not ours. */
+         link_if.recv_msg(link_port, NULL, NULL, NULL, NULL);
+         continue;
+      }
+      if (len != LINK_MSG_SIZE)
+         continue;
+      if (buf[0] == LINK_MSG_RTS)
       {
          if (rts_count < RTS_MAX)
          {
-            rts_val[rts_count] = buf[2];
+            rts_val[rts_count] = buf[2] & 1;
             rts_tick[rts_count] = tick;
             rts_count++;
          }
       }
-      else if (len == LINK_MSG_SIZE && buf[0] == LINK_MSG_BYTE)
+      else if (buf[0] == LINK_MSG_BYTE)
       {
          /* A game with its own receive handler never reads through the BIOS,
           * so what it has already been handed is let go to make room. */
@@ -183,67 +197,83 @@ static void pump(void)
          else
             say(RETRO_LOG_WARN, "Link cable: inbox full, byte dropped%u%d\n", 0, 0);
       }
-      len = sizeof(buf);
    }
 }
 
 static void refresh_peers(void)
 {
    unsigned count = 0;
-   int id = link_if->peers(link_port, &count);
-   unsigned was = peers;
+   int id = link_if.peers(link_port, &count);
+   uint32_t was = peers;
 
    peers = (id < 0) ? 0 : count;
    if (peers != was)
    {
-      /* Bytes on their way to the last cable belong to it, not to this one,
-       * and the far end has to be told where this one's RTS stands. */
+      /* The far end has to be told where this one's RTS stands; a pin with
+       * nothing on it reads released. */
       rts_count = 0;
       peer_rts = 1;
-      rts_unsaid = true;
-      inbox_count = 0;
-      inbox_raised = 0;
-      anchored = false;
-      say(RETRO_LOG_WARN, "Link cable: %u machine(s) on the wire, this one is %d\n",
+      rts_unsaid = 1;
+      say(RETRO_LOG_INFO, "Link cable: %u machine(s) on the wire, this one is %d\n",
           peers, id);
    }
 }
 
-static void rendezvous(void)
+/* Publish `local`, promise a grain beyond it, and ask for `request`, never past
+ * the promise or this run's end. Then take every message now receivable. */
+static void advance(uint64_t local, uint64_t request)
 {
-   uint32_t wake = RETRO_LINK_WAKE_NONE;
-   uint64_t grant;
-
-   uint64_t request = now + LINK_GRAIN;
-
-   refresh_peers();
-   /* Never past the end of a fixed window. A peer that has reached the edge
-    * stops there, having promised a grain beyond it; ask it for more than that
-    * and neither machine moves. */
-   if (ngp_fixed_frames && in_frame && request > frame_end)
-      request = frame_end > now ? frame_end : now;
-   grant = link_if->advance(link_port, now, now + LINK_GRAIN, request, &wake);
-   anchored = true;
+   if (promise < local + LINK_GRAIN)
+      promise = local + LINK_GRAIN;
+   if (request > promise)
+      request = promise;
+   if (request > frame_end)
+      request = frame_end;
+   grant = link_if.advance(link_port, local, promise, request, NULL);
    pump();
+}
+
+/* Before the next instruction: make sure it starts below the grant. */
+static void hold_to_grant(void)
+{
+   while (own_clock < frame_end && grant != RETRO_LINK_UNBOUNDED && own_clock >= grant)
+      advance(own_clock, own_clock + LINK_GRAIN);
+}
+
+void ngp_link_frame_begin(void)
+{
+   if (!link_port)
+      return;
+   /* Only a state from another session can leave the clock outside this
+    * run's span; start the span where the machine stands. */
+   if (own_clock < edge || own_clock - edge >= NGP_FRAME_TICKS)
+      edge = own_clock;
+   frame_end = edge + NGP_FRAME_TICKS;
+   advance(edge, edge);
+   refresh_peers();
    if (rts_unsaid && peers >= 2)
       ngp_link_set_rts(local_rts);
+   hold_to_grant();
+}
 
-   if (grant == RETRO_LINK_UNBOUNDED)
-      limit = now + LINK_GRAIN;       /* uncabled: look again a grain from now */
-   else if (grant > now)
-      limit = grant;
-   else
-      limit = now + 1;                /* woken without a grant: ask again at once */
+bool ngp_link_frame_running(void)
+{
+   return own_clock < frame_end;
+}
+
+void ngp_link_frame_end(void)
+{
+   if (!link_port)
+      return;
+   advance(frame_end, frame_end);
+   edge = frame_end;
 }
 
 void ngp_link_ran(unsigned ticks)
 {
    own_clock += ticks;
-   if (!link_port)
-      return;
-   now += ticks;
-   if (now >= limit)
-      rendezvous();
+   if (link_port)
+      hold_to_grant();
 }
 
 static void drop_front(void)
@@ -295,18 +325,12 @@ static void send_msg(uint8_t type, uint8_t value, uint64_t tick)
 {
    uint8_t msg[LINK_MSG_SIZE];
 
-   /* The first rendezvous anchors the origin the bus measures ticks from; a
-    * message sent before it lands in the peer's far future. Asking for where
-    * this machine already stands is granted at once. */
-   if (!anchored)
-   {
-      link_if->advance(link_port, now, now + LINK_GRAIN, now, 0);
-      anchored = true;
-   }
+   if (tick < promise)
+      tick = promise;
    memset(msg, 0, sizeof(msg));
    msg[0] = type;
    msg[2] = value;
-   link_if->send(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+   link_if.send_msg(link_port, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 void ngp_link_set_rts(uint8_t value)
@@ -322,11 +346,11 @@ void ngp_link_set_rts(uint8_t value)
    local_rts = value;
    if (peers < 2)
    {
-      rts_unsaid = true;
+      rts_unsaid = 1;
       return;
    }
-   rts_unsaid = false;
-   send_msg(LINK_MSG_RTS, value, now + LINK_GRAIN);
+   rts_unsaid = 0;
+   send_msg(LINK_MSG_RTS, value, own_clock + LINK_GRAIN);
 }
 
 uint8_t ngp_link_cts(void)
@@ -365,44 +389,10 @@ void system_comms_write(uint8_t data)
    if (!link_port || peers < 2)
       return;
 
-   if (line_free < now + LINK_GRAIN)
-      line_free = now + LINK_GRAIN;
+   if (line_free < own_clock + LINK_GRAIN)
+      line_free = own_clock + LINK_GRAIN;
    send_msg(LINK_MSG_BYTE, data, line_free);
    line_free += LINK_BYTE_TICKS;
-}
-
-uint32_t ngp_link_frame_begin(uint32_t window)
-{
-   uint32_t ticks = window > fixed_over ? window - fixed_over : 1;
-
-   if (!link_port)
-      return ticks;
-   /* A machine the bus is about to anchor afresh (a cable joined, or it has
-    * never called in) runs a whole window: its origin is where it stands now,
-    * so every unit anchored at this edge ends every later window on the very
-    * same bus tick, not give or take each one's last overshoot. */
-   refresh_peers();
-   if (!anchored)
-      ticks = window;
-   frame_end = now + ticks;
-   in_frame = true;
-   /* Meet the peers at the edge, so a cable joined between frames anchors
-    * every machine at the start of the same window. */
-   rendezvous();
-   return ticks;
-}
-
-void ngp_link_frame_end(uint32_t ran, uint32_t ticks)
-{
-   fixed_over = ran > ticks ? ran - ticks : 0;
-   if (!link_port)
-      return;
-   in_frame = false;
-   /* Promise a grain past the edge before stopping at it, so a peer finishing
-    * its own window a few ticks later is not held up by this one. Asking for
-    * where this machine already is is granted at once. */
-   if (peers >= 2)
-      link_if->advance(link_port, now, now + LINK_GRAIN, now, NULL);
 }
 
 uint64_t ngp_link_own_clock(void)
@@ -410,68 +400,36 @@ uint64_t ngp_link_own_clock(void)
    return own_clock;
 }
 
-/* The link's half of a savestate. This machine's own clock is its own and is
- * saved as it stands. Anything stamped on the BUS clock is saved as how far it
- * lies from `now`, never as a tick: that clock belongs to the session and never
- * goes backwards, so a state is loaded into a bus that has moved on. What is
- * still ON the wire, not yet pumped into the inbox, is the frontend's to put
- * back (LinkCoordinator's group snapshot); what has landed here is ours. */
+/* The link's half of a savestate, every tick as it stands: a load puts the
+ * port back where the state was taken, and the frontend restores the bus to
+ * the same instant. Nothing here is reset or re-synced on a load. */
 int ngp_link_StateAction(void *data, int load, int data_only)
 {
-   int64_t inbox_rel[INBOX_MAX];
-   int64_t rts_rel[RTS_MAX];
-   /* Clamped: a line free or a rendezvous already behind `now` means "now",
-    * and a stale negative distance would make two equal machines' states
-    * differ by nothing but how far the bus clock had run. */
-   int64_t limit_rel = limit > now ? (int64_t)(limit - now) : 0;
-   int64_t line_rel = line_free > now ? (int64_t)(line_free - now) : 0;
-   uint8_t anchored_b = anchored;
-   /* Absolute copies too. Under fixed windows netplay puts the bus back to the
-    * instant the state was taken, so the link clock goes back with it. */
-   uint64_t s_now = now, s_limit = limit, s_line = line_free;
-   uint64_t s_inbox_tick[INBOX_MAX];
-   uint64_t s_rts_tick[RTS_MAX];
-   uint32_t s_peers = peers;
-   uint8_t unsaid_b = rts_unsaid;
-   unsigned i;
-
-   memcpy(s_inbox_tick, inbox_tick, sizeof(s_inbox_tick));
-   memcpy(s_rts_tick, rts_tick, sizeof(s_rts_tick));
-   for (i = 0; i < INBOX_MAX; i++)
-      inbox_rel[i] = i < inbox_count ? (int64_t)(inbox_tick[i] - now) : 0;
-   for (i = 0; i < RTS_MAX; i++)
-      rts_rel[i] = i < rts_count ? (int64_t)(rts_tick[i] - now) : 0;
-
+   SFORMAT StateRegs[] =
    {
-      SFORMAT StateRegs[] =
-      {
-         SFVARN(own_clock, "own_clock"),
-         SFVARN(tx_done_at, "tx_done_at"),
-         SFVARN(limit_rel, "limit_rel"),
-         SFVARN(line_rel, "line_rel"),
-         SFVARN(anchored_b, "anchored"),
-         SFARRAYN(inbox, INBOX_MAX, "inbox"),
-         SFARRAY64N((uint64_t *)inbox_rel, INBOX_MAX, "inbox_rel"),
-         SFVARN(inbox_count, "inbox_count"),
-         SFVARN(inbox_raised, "inbox_raised"),
-         SFVARN(local_rts, "local_rts"),
-         SFVARN(peer_rts, "peer_rts"),
-         SFVARN(unsaid_b, "rts_unsaid"),
-         SFARRAYN(rts_val, RTS_MAX, "rts_val"),
-         SFARRAY64N((uint64_t *)rts_rel, RTS_MAX, "rts_rel"),
-         SFVARN(rts_count, "rts_count"),
-         SFVARN(fixed_over, "fixed_over"),
-         SFVARN(s_now, "now"),
-         SFVARN(s_limit, "limit"),
-         SFVARN(s_line, "line_free"),
-         SFVARN(s_peers, "peers"),
-         SFARRAY64N(s_inbox_tick, INBOX_MAX, "inbox_tick"),
-         SFARRAY64N(s_rts_tick, RTS_MAX, "rts_tick"),
-         SFEND
-      };
-      if (!MDFNSS_StateAction(data, load, data_only, StateRegs, "LINK", true))
-         return 0;
-   }
+      SFVARN(own_clock, "own_clock"),
+      SFVARN(tx_done_at, "tx_done_at"),
+      SFVARN(edge, "edge"),
+      SFVARN(frame_end, "frame_end"),
+      SFVARN(promise, "promise"),
+      SFVARN(grant, "grant"),
+      SFVARN(peers, "peers"),
+      SFVARN(line_free, "line_free"),
+      SFARRAYN(inbox, INBOX_MAX, "inbox"),
+      SFARRAY64N(inbox_tick, INBOX_MAX, "inbox_tick"),
+      SFVARN(inbox_count, "inbox_count"),
+      SFVARN(inbox_raised, "inbox_raised"),
+      SFVARN(local_rts, "local_rts"),
+      SFVARN(peer_rts, "peer_rts"),
+      SFVARN(rts_unsaid, "rts_unsaid"),
+      SFARRAYN(rts_val, RTS_MAX, "rts_val"),
+      SFARRAY64N(rts_tick, RTS_MAX, "rts_tick"),
+      SFVARN(rts_count, "rts_count"),
+      SFEND
+   };
+
+   if (!MDFNSS_StateAction(data, load, data_only, StateRegs, "LINK", true))
+      return 0;
 
    if (load)
    {
@@ -481,32 +439,6 @@ int ngp_link_StateAction(void *data, int load, int data_only)
          inbox_raised = inbox_count;
       if (rts_count > RTS_MAX)
          rts_count = RTS_MAX;
-      in_frame = false;
-      if (ngp_fixed_frames)
-      {
-         now = s_now;
-         limit = s_limit;
-         line_free = s_line;
-         memcpy(inbox_tick, s_inbox_tick, sizeof(inbox_tick));
-         memcpy(rts_tick, s_rts_tick, sizeof(rts_tick));
-         if (link_port)
-            peers = s_peers;
-      }
-      else
-      {
-         /* Nothing puts the bus back: the link clock carries on, and what was
-          * in flight lands as far ahead as it was. */
-         for (i = 0; i < inbox_count; i++)
-            inbox_tick[i] = now + inbox_rel[i];
-         for (i = 0; i < rts_count; i++)
-            rts_tick[i] = now + rts_rel[i];
-         limit = now + (limit_rel > 0 ? (uint64_t)limit_rel : 0);
-         line_free = now + (line_rel > 0 ? (uint64_t)line_rel : 0);
-      }
-      anchored = anchored_b != 0;
-      rts_unsaid = unsaid_b != 0;
-      local_rts &= 1;
-      peer_rts &= 1;
    }
    return 1;
 }
